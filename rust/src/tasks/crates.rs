@@ -1,12 +1,12 @@
 use std::cmp::Reverse;
-use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
 use argh::FromArgs;
-use db_dump::crates::CrateId;
 use rayon::prelude::*;
+
+use crate::crates_dump;
 
 use semver::Version;
 use serde::Deserialize;
@@ -120,51 +120,34 @@ fn generate_javascript_crates_index(crates: &[Crate], minifier: &Minifier) -> St
 impl Task for CratesTask {
     fn execute(&self) -> crate::Result<()> {
         let mut crates: Vec<Crate> = Vec::new();
-        let mut crate_downloads = Vec::new();
-        let mut latest_versions = HashMap::new();
-
-        db_dump::Loader::new()
-            .crate_downloads(|row| {
-                crate_downloads.push(row);
-            })
-            .versions(|row| match latest_versions.entry(row.crate_id) {
-                Entry::Vacant(entry) => {
-                    entry.insert(row);
-                }
-                Entry::Occupied(mut entry) => {
-                    if row.created_at > entry.get().created_at {
-                        entry.insert(row);
-                    }
-                }
-            })
-            .load(&self.db_dump_path)?;
+        let tables = crates_dump::load_index_tables(&self.db_dump_path)?;
+        let mut crate_downloads = tables.crate_downloads;
+        let latest_versions = tables.latest_versions;
 
         // get top 20K of top downloaded crates
         crate_downloads.sort_by(|a, b| b.downloads.cmp(&a.downloads));
-        let top_crates_id: Vec<CrateId> = crate_downloads
+        let top_crates_id: Vec<u32> = crate_downloads
             .iter()
             .map(|row| row.crate_id)
             .take(MAX_CRATE_SIZE + 1000)
             .collect();
 
-        db_dump::Loader::new()
-            .crates(|row| {
-                if !top_crates_id.contains(&row.id) {
-                    return;
-                }
-                // Filter out aws_sdk crates and auto-generated google api crates.
-                if row.name.starts_with("aws_sdk_")
-                    || row.description.starts_with(GOOGLE_API_CRATES_FILTER_PREFIX)
-                {
-                    return;
-                }
-                crates.push(Crate {
-                    name: row.name,
-                    description: row.description,
-                    version: latest_versions.get(&row.id).unwrap().num.clone(),
-                });
-            })
-            .load(&self.db_dump_path)?;
+        for row in tables.crates {
+            if !top_crates_id.contains(&row.id) {
+                continue;
+            }
+            // Filter out aws_sdk crates and auto-generated google api crates.
+            if row.name.starts_with("aws_sdk_")
+                || row.description.starts_with(GOOGLE_API_CRATES_FILTER_PREFIX)
+            {
+                continue;
+            }
+            crates.push(Crate {
+                name: row.name,
+                description: row.description,
+                version: latest_versions.get(&row.id).unwrap().num.clone(),
+            });
+        }
 
         let mut collector = WordCollector::new();
         crates.iter().for_each(|item: &Crate| {
